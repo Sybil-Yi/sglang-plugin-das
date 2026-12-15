@@ -2,6 +2,33 @@
 
 > **本文用途**：持续记录本仓 `hcu_sglang` 每次代码迁移或开发完成的步骤、提交范围、实际验证与未完成条件。2026-10-28 起，本仓从仅维护方法推进到同时维护运行时代码；早期方法库限制不再禁止当前包落地。
 
+## 2026-12-10 BoltOPs 融合算子跨模型共享（target 与 NEXTN draft）
+
+触发条件：`SGLANG_ENABLE_BOLTOPS_GEMM_ALLREDUCE=1` 启动 Qwen3.8-27B 时，target 模型与 NEXTN draft 模型各初始化一次 `BoltOpsGemmAllReduceManager`，两者的 row projection 形状完全重合（实测两侧均为 12 个 unique `(m,n,k,variant)`）。
+
+原行为：第二个 manager 再次调用 `GemmAllReduce(...)`，命中 BoltOPs `boltops/dist/gemm_allreduce.py:158-163` 的 `_CONSTRUCTED` 去重分支，该分支执行 `env.disable_cache()` 强制重新编译且不写回磁盘缓存。同机实测：target 侧 480 个投影 / 12 个 shape 耗时 18 s（磁盘缓存命中），draft 侧 12 个投影 / 12 个 shape 耗时 817 s。`mode=1` 启动 21.2 min、`mode=0` 7.2 min，差异全部落在这一段，压测阶段两侧均为 3.7 min。
+
+本次变更仅一个文件：`hcu_sglang/layers/boltops_gemm_allreduce_manager.py` 新增进程级注册表 `_SHARED_OPERATORS`（键 `(device, m, n, k, variant)`，值 `[op, 引用计数]`）与 `_release_shared()`；`_initialize` 改为查表优先，只有注册表缺失的 shape 才构造；`close()` 改为递减引用计数、归零才真正 `close()`，构造中途异常时回滚已取得的引用。原 `prebuilt ... prebuilt M=[...]` 报文未改动，另加仅在发生复用时打印的 `reused N/M shape(s) from the process registry` 日志。
+
+实际验证（容器 `yyt-sglang0522-clear`，gfx936，TP8，BF16，Qwen3.8-27B）：
+
+| 检查 | 本阶段实际结果 |
+|---|---|
+| 注册表引用计数（一次性手工桩，非仓内用例） | 两个 manager 拿到同一对象；refs 2→1 时未释放；归零后 `close()` 恰好一次；重复释放幂等 |
+| 端到端启动（`PLUGIN_OVERLAY` 指向本仓源码，`mode=1`） | 8 个 rank 均打印 `reused 12/12 shape(s)`；第二次 prebuild 间隔由 817 s 降至 18 s；进程起至 `fired up` 7.4 min（改动前 21.2 min） |
+| 运行期融合命中 | 日志出现 128 条 `first Python invocation`（`role=mlp_down` / `attention_o`）；压测 `status=ok`，64/64 完成 |
+| 关闭路径 | 无 `cannot be rebound` / `already closed`；进程退出后 8 卡显存回落至 2 MiB |
+
+未验证项：未重打 wheel，验证走 `PLUGIN_OVERLAY=/wksp/sglang-hy/sglang-plugin-das`，site-packages 安装副本仍是旧代码，正式使用前需按 [安装说明](installation.md) 重建并覆盖安装；未在仓内新增 unittest 用例，上述引用计数结论来自一次性手工桩而非可重放用例；未验证 target 与 draft 在不同 HIP stream 上并发调用同一 `GemmAllReduce`（该对象要求同一 stream，当前两者串行执行，未触发约束）；未做算子或端到端吞吐的 A/B 回归，本次只测启动墙钟时间；未验证 `close()` 在 scheduler 收尾之外被提前调用（例如单个 runner 先销毁）时的行为。
+
+## 2026-12-07 Qwen3.8 GEMM+AllReduce M 矩阵接入（待验证）
+
+本机已检查：指定容器的 Qwen3.8-27B 配置为 BF16、hidden_size=5120、attention heads=24、head_dim=256、intermediate_size=17408。TP8 时 full attention `o_proj` 本地 K=768，dense MLP `down_proj` 本地 K=2176；此前 TP2 模型实测对应 K=3072/8704。原 `feat/boltops-gemm-allreduce-p2` 提交 `4e4bb37` 只接 dense FFN `down_proj`，并只预建 `chunked_prefill_size` 对应 M；不能声称已覆盖本次表中的 Attention O 或七个 M。
+
+本次源码变更仅保留 `SGLANG_ENABLE_BOLTOPS_GEMM_ALLREDUCE=0|1` 总开关。开启后自动考虑 M=256、512、1024、2048、4096、8192、16384 的全部值，在启动时预建符合 BoltOPs 静态条件的算子；TP8 的 M=256 因输出 tile 数 20 不能被 8 整除而排除。预建按模型实际权重 shape 区分 Attention O 与 MLP Down，运行时要求输入 M、N、K、BF16、TP 组和边界契约匹配；不合格时调用当前有效的原始 forward。Attention O 的已归约输出在 `StageBoundary.finish` 直接记录为完整 tensor，避免下一阶段二次归约；FFN 沿既有 `FfnExit.finish` 交接。多 rank 预建条目与候选 M 集合进行一致性对比。全部静态合格 shape 预建会增加启动编译时间与内存占用，仍待模型启动验证。
+
+本次只完成源码与文档修改。用户此前要求暂停 P4 测试，故新增 TP8 shape 的 BoltOPs 数值、Graph replay、模型输出一致性及性能均未执行；不能把 TP2 的 P3/P4 数据外推为 TP8。恢复测试后先验证 BF16 TP8 两类实际 shape 与 Attention 边界正确性，再逐 M 比较算子和模型端到端性能，记录大 payload 下 AITER 是否回退。原始日志应保存在 `sglang-gemm-fused` 指定输出目录。
+
 ## 时间索引
 
 开发与验证记录按日期从早到晚排列；同一天沿用原记录顺序，未提供具体时刻的条目不推定先后。跨日执行的历史记录按起始日期归档，保留原文中的实际执行日期与验证边界。
@@ -6164,3 +6191,41 @@ SGLang v0.5.22 基线为 `baa9bef`，adapter 为 `692a210`，plugin 基线为 `3
 HCU 显式选择 Sage 时复用 SGLang 的 `SageAttentionBackend` 和定长 `forward`，
 变长调用使用 `sageattn_varlen`，按调用方的尾部 padding 标志清零。
 安装与组件配置见[安装说明](installation.md#hcu-sageattention-可选依赖)。
+
+## 2026-12-06 BoltOPs GEMM + AllReduce P2 接入
+
+P2 在 `linear_fusion.register_hooks()` 的现有注册链后追加
+`boltops_gemm_allreduce.register_hooks()`。新模块在 `ModelRunner.initialize`
+后读取 `SGLANG_ENABLE_BOLTOPS_GEMM_ALLREDUCE`，使用 TP CPU group 比对各
+rank 的开关；默认关闭时不导入 BoltOPs/TileLang。开启后由 manager 在 Graph
+捕获前扫描 dense Qwen2MoeMLP 的 FFN `down_proj`，按唯一 MNK/dtype
+预建算子。运行时只在 FFN 边界拥有 TP SUM、输入形状和类型完全符合时替换
+row forward，复制 IPC 输出，并通过 `already_reduced=True` 完成边界，
+避免二次归约。关闭服务时在 Graph backend cleanup 后关闭算子。Python
+调用命中日志不包含 Graph replay。
+
+工作分支 `feat/boltops-gemm-allreduce-p2`，位于
+`../sglang-gemm-fused/worktrees/sglang-plugin-das-p2`。指定容器的定向契约测试
+2 项通过，L0 gate 969 文件、0 错误。使用容器原安装的 BoltOPs/TileLang
+且开关为 1 的 Qwen3.8-27B TP2 服务完成权重加载、Graph 捕获和健康检查；
+两个 rank 都记录依赖缺失并回退。原安装的 BoltOPs 缺少 `boltops.dist`，
+因此该冒烟不证明融合命中。使用本地源码启动 BoltOPs 分布式 pytest 时，
+其 `test/conftest.py` 对当前 Triton >=3.7 主动跳过整轮，执行了 0 项；
+真实融合路径的数值和 Graph 行为仍待验证。完整证据见
+`../sglang-gemm-fused/reports/P2_INTEGRATION_RESULT.md`。
+
+P3 模型对照发现 `FfnExit.finish()` 在 `with FfnExit` 退出后才调用。
+原 Hook 在 `__exit__` 立即移除了活动状态，导致融合 row 输出进入原
+`finish()` 再次归约。现在正常退出时将状态暂存至 `finish()`，异常退出时
+丢弃，`finish()` 消费后清除；首个已归约 FFN 完成会记录日志。
+定向回归显式覆盖 `__enter__ → __exit__ → finish` 顺序。
+修复后的模型对照证据将记录于
+`../sglang-gemm-fused/reports/P3_CORRECTNESS_RESULT.md`。
+
+修复后的 Qwen3.8-27B BF16/TP2 实测保留原 NEXTN、AITER custom AR
+和 Graph 参数。两组固定 4096-token 输入的 64 个生成 token、文本、
+全部输出 logprob 与关闭侧完全一致；原 `random-ids` 4096/1024、
+并发 1/2/4/8/16/32 矩阵 6/6 组完成。两 rank 的融合 row 与
+`already_reduced=True` FFN finish Python 调用计数均为 195，计数不含
+Graph replay。报告已保存于上述路径；FP16 按用户要求暂不测试，
+其它拓扑及特殊回退、性能仍待验证。

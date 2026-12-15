@@ -315,3 +315,31 @@ NUMA 两项和 AITER AG 在固定上游已默认开启，PLE inplace SiLU 已默
 部署可以省略这些重复 export。`GPU_MAX_HW_QUEUES`、网络/RDMA、缓存路径、
 插件启用、`HCU_SLIMQUANT`、bootstrap timeout 与超长上下文许可保留在部署层；
 不能把本节点的驱动绕行和资源选择作为所有模型的默认值。
+
+## BoltOPs GEMM + AllReduce 实验开关
+
+`SGLANG_ENABLE_BOLTOPS_GEMM_ALLREDUCE=0|1`，默认 `0`。启动服务前设置；
+所有 TP rank 必须一致，修改后重启服务。关闭时继续调用现有 RowParallelLinear
+和 stage boundary 归约。开启后自动考虑 M=256、512、1024、2048、4096、
+8192、16384 的全部静态合格值，按实际输入 M 分发。
+只有这一项融合环境变量：
+
+```bash
+export SGLANG_ENABLE_BOLTOPS_GEMM_ALLREDUCE=1
+```
+
+融合目标为 Qwen3.8 BF16 的 full attention `o_proj` 与 dense MLP
+`down_proj`。TP8 预期本地 K 分别为 768 和 2176，N 均为 5120；运行时
+依实际权重和输入 shape 校验。仅单机 TP2/4/8、相同 TP 组、未量化、
+输入连续、边界归约合同匹配时调用融合算子，其余路径沿用原调用。
+该开关不修改 custom all-reduce 后端选项，也不会改变请求实际 M；
+某个 M 要命中，仍需要相应的模型请求。所有静态合格 shape 会在模型
+初始化期间预建，增加启动编译时间和内存占用。
+`N=5120` 时 TP8 的 M=256 输出 tile 数为 20，不能被 8 整除，故不会预建；
+TP8 从 M=512 起可通过这一静态对齐门槛。TP2/TP4 的七档 M 均可通过
+静态对齐检查，实际命中仍依赖上述运行时条件。
+
+开启需要可导入 `boltops.dist.GemmAllReduce` 和 TileLang IPC 后端。依赖缺失时
+各 rank 一致跳过预建并记录原因；融合调用过程中出现错误会向上抛出。
+原单 M FFN 路径已在 BF16 TP2 通过真实融合、Graph、模型正确性验证；
+新增七档 M 与 Attention O 路径的 TP8 GPU、Graph 和性能尚未验证。
