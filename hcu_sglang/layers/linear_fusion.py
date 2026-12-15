@@ -19,7 +19,7 @@ def normalize_projection_input(hidden, weight, residual=None, eps=1e-6, update=T
 
 
 def register_hooks():
-    from . import row_fusion, current_linear, boltops_gemm_allreduce
+    from . import row_fusion, current_linear, boltops_allreduce_hooks
     row_fusion.register_hooks()
     current_linear.register_hooks()
-    boltops_gemm_allreduce.register_hooks()
+    boltops_allreduce_hooks.register_hooks()

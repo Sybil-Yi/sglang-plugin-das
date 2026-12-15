@@ -2,6 +2,49 @@
 
 > **本文用途**：持续记录本仓 `hcu_sglang` 每次代码迁移或开发完成的步骤、提交范围、实际验证与未完成条件。2026-10-28 起，本仓从仅维护方法推进到同时维护运行时代码；早期方法库限制不再禁止当前包落地。
 
+## 2026-12-15 GLM-5 prefill 复用预量化激活
+
+GLM-5 的反量化路径支持 RowParallelLinear 的 `input_quant_args`。在调用
+BoltOPs 前检查 INT8 激活和 FP32 token scale 的形状、dtype、设备及连续性。
+命中时将两者直接传给算子。对于普通 BF16 激活，LightOp 量化只在通过
+分派和归约边界检查之后运行。回退时保留调用参数。
+
+## 2026-12-15 BoltOPs BF16 与反量化接入拆分
+
+`boltops_gemm_allreduce.py` 负责 Qwen BF16 投影的候选、输入检查和算子调用。
+`boltops_gemm_dequant_allreduce.py` 负责 GLM-5 的 prefill 形状、INT8 权重
+布局及量化。两者通过预建条目的 variant 分派。公共 manager 按 rank 核对
+候选并管理算子缓存和释放，`boltops_allreduce_hooks.py` 负责总开关、
+统一的 RowParallelLinear Hook、FFN 与 Attention 的已归约输出交接。
+两条路径继续使用原有环境变量和算子变体。
+
+容器 `yyt-sglang0522-clear` 的 8 项定向回归通过，覆盖单次 Hook 注册、
+两类算子调用、GLM-5 的 12 组预建和归约交接。宿主 L0 检查通过。
+本次为接入层重构，未重跑 HCU 数值或模型端到端测试。
+
+## 2026-12-15 GLM-5 Channel INT8 prefill GEMM + Dequantize + AllReduce
+
+基线为插件 `a53e47a`、SGLang 0.5.22、BoltOPs `589201a`。检查
+`GLM-5-Channel-INT8-w8a8` 的 checkpoint 配置和权重索引后，选定 TP8 的
+dense FFN `mlp.down_proj` 与 MLA `self_attn.o_proj`，本地权重的逻辑
+`[N,K]` 分别是 `[6144,1536]`、`[6144,2048]`。沿用
+`SGLANG_ENABLE_BOLTOPS_GEMM_ALLREDUCE`，按实际加载权重预建两个 K 与
+六个 M 的组合。静态与运行时范围见[配置说明](configuration.md#glm-5-channel-int8-prefill)。
+
+原路径先用 LightOp 做对称动态 per-token INT8 量化，再调用线性层配置的
+scaled GEMM，由 stage boundary 完成 TP SUM。接入后，两端仍使用相同的
+激活量化。已有 INT8 `[N,K]` 权重直接传入，连续底层存储的 `[K,N]`
+转置视图恢复为 `[N,K]`，两者均不复制权重。BoltOPs 在 INT32 累加后用
+FP32 token/channel scale 反量化至 BF16，随后归约。FFN 和 attention
+边界消费已归约结果。其他模式、布局与形状交给当前有效的原始 Hook 链。
+
+容器 `yyt-sglang0522-clear` 的 8 项定向回归通过，覆盖 12 个候选、两种
+投影边界和 decode、mixed、target verify 回退。gfx936 TP8 算子测试对
+`(256,6144,1536)` 和 `(256,6144,2048)` 使用 LightOp 量化，在 eager 和
+更新输入后的 Graph replay 中均与 INT32 GEMM、FP32 反量化、BF16 逐
+rank 贡献及 FP32 顺序求和的参考逐元素一致。其余十组的真机算子数值、
+完整模型服务和端到端 A/B 待验证。
+
 ## 2026-12-10 BoltOPs 融合算子跨模型共享（target 与 NEXTN draft）
 
 触发条件：`SGLANG_ENABLE_BOLTOPS_GEMM_ALLREDUCE=1` 启动 Qwen3.8-27B 时，target 模型与 NEXTN draft 模型各初始化一次 `BoltOpsGemmAllReduceManager`，两者的 row projection 形状完全重合（实测两侧均为 12 个 unique `(m,n,k,variant)`）。

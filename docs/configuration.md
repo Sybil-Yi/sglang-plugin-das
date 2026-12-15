@@ -343,3 +343,32 @@ TP8 从 M=512 起可通过这一静态对齐门槛。TP2/TP4 的七档 M 均可�
 各 rank 一致跳过预建并记录原因；融合调用过程中出现错误会向上抛出。
 原单 M FFN 路径已在 BF16 TP2 通过真实融合、Graph、模型正确性验证；
 新增七档 M 与 Attention O 路径的 TP8 GPU、Graph 和性能尚未验证。
+
+### GLM-5 Channel INT8 prefill
+
+同一开关也启用 `GLM-5-Channel-INT8-w8a8` 的单机 TP8 路径。模型初始化后按
+实际权重预建下表组合，运行时按输入张量的行数精确匹配。
+
+| 投影 | M | N | rank 本地 K |
+| --- | --- | --- | --- |
+| dense FFN `mlp.down_proj` | 256、512、1024、2048、4096、8192 | 6144 | 1536 |
+| MLA `self_attn.o_proj` | 256、512、1024、2048、4096、8192 | 6144 | 2048 |
+
+该路径读取对称 per-channel INT8 权重与 FP32 scale，调用
+`boltops.dist.GemmDequantAllReduce` 的
+`int8_int32_fp32_bf16` 变体。INT8 GEMM 以 INT32 累加，FP32 反量化后
+每个 rank 的 BF16 贡献参与 AllReduce，最终返回 BF16。运行时要求普通或
+拆分 prefill、连续 BF16 输入和匹配的 TP SUM 边界。混合批、decode、
+投机验证、prefill CP 和其他形状沿用现有路径。
+
+命中后，若 RowParallelLinear 带有 `input_quant_args`，直接复用同设备的
+连续 INT8 激活 `[M,K]` 和 FP32 token scale `[M]` 或 `[M,1]`。普通 BF16
+调用在确认命中后才使用 LightOp 量化。预量化参数无效或融合条件不满足时，
+原参数交给现有路径。
+
+端到端验证时按 `first Python invocation` 日志中的角色、实际 MNK 和
+`int8_int32_fp32_bf16` 确认命中。日志中的 Python 计数不包含 Graph replay。
+
+BF16 和反量化路径各自定义候选筛选和算子调用。两个路径共用同一个
+`RowParallelLinear.forward` Hook、算子生命周期和已归约输出交接。
+运行时按预建条目的 variant 分派，使用同一个环境变量启用。

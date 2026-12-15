@@ -4,9 +4,14 @@ import importlib.util
 import logging
 import os
 
+from . import boltops_gemm_allreduce, boltops_gemm_dequant_allreduce
+
 
 logger = logging.getLogger(__name__)
-M_SIZES = (256, 512, 1024, 2048, 4096, 8192, 16384)
+OPERATIONS = {
+    operation.VARIANT: operation
+    for operation in (boltops_gemm_allreduce, boltops_gemm_dequant_allreduce)
+}
 
 # Process-wide GemmAllReduce registry: (device, m, n, k, variant) -> [op, refcount].
 # The target model and the NEXTN draft model each build their own manager, and their
@@ -64,9 +69,6 @@ class BoltOpsGemmAllReduceManager:
         import torch
         import torch.distributed as dist
         from sglang.srt.layers.linear import RowParallelLinear
-        from sglang.srt.layers.layer_boundary.stage import StageBoundary
-        from sglang.srt.models.qwen2_moe import Qwen2MoeMLP
-        from sglang.srt.models.qwen3_5 import Qwen3_5AttentionDecoderLayer
         from sglang.srt.runtime_context import get_parallel
 
         parallel = get_parallel()
@@ -75,7 +77,12 @@ class BoltOpsGemmAllReduceManager:
         device_group = getattr(group, "device_group", None)
         if cpu_group is None or device_group is None:
             raise RuntimeError("BoltOPs requires TP CPU and device process groups")
-        m_sizes = M_SIZES
+        operation = (
+            boltops_gemm_dequant_allreduce
+            if boltops_gemm_dequant_allreduce.supports(model, group)
+            else boltops_gemm_allreduce
+        )
+        m_sizes = operation.M_SIZES
         candidates = []
         reason = None
         if group.world_size not in (2, 4, 8) or not _same_node(group.ranks, group.world_size):
@@ -88,50 +95,43 @@ class BoltOpsGemmAllReduceManager:
         ):
             reason = "TP CPU/device group member order differs"
         else:
-            for name, parent in model.named_modules():
-                mlp = getattr(parent, "mlp", None)
-                boundary = getattr(parent, "ffn_boundary", None)
-                targets = []
-                if isinstance(mlp, Qwen2MoeMLP) and isinstance(boundary, StageBoundary):
-                    targets.append(("mlp.down_proj", getattr(mlp, "down_proj", None), "tp"))
-                if isinstance(parent, Qwen3_5AttentionDecoderLayer) and isinstance(getattr(parent, "attn_boundary", None), StageBoundary):
-                    targets.append(("o_proj", getattr(parent, "o_proj", None), "attn_tp"))
-                for suffix, layer, parallel_group in targets:
-                    if not isinstance(layer, RowParallelLinear):
+            for name, layer, parallel_group in operation.projections(model):
+                if not isinstance(layer, RowParallelLinear):
+                    continue
+                weight = getattr(layer, "weight", None)
+                if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
+                    continue
+                if (
+                    layer.reduce_results
+                    or not layer.input_is_parallel
+                    or layer.use_dp_attention_reduce
+                    or layer.use_decode_attn_tp
+                    or layer.bias is not None
+                    or layer.skip_bias_add
+                    or layer.parallel_group != parallel_group
+                    or getattr(layer.tp_group, "ranks", None) != group.ranks
+                ):
+                    continue
+                shape = operation.weight_shape(layer, parallel_group)
+                if shape is None:
+                    continue
+                n, k = shape
+                for m in m_sizes:
+                    if (m // 256) * (n // 256) % group.world_size:
                         continue
-                    weight = getattr(layer, "weight", None)
-                    if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
-                        continue
-                    n, k = map(int, weight.shape)
-                    if (
-                        layer.reduce_results
-                        or not layer.input_is_parallel
-                        or layer.use_dp_attention_reduce
-                        or layer.use_decode_attn_tp
-                        or layer.quant_config is not None
-                        or type(layer.quant_method).__name__ != "UnquantizedLinearMethod"
-                        or layer.bias is not None
-                        or layer.skip_bias_add
-                        or layer.parallel_group != parallel_group
-                        or getattr(layer.tp_group, "ranks", None) != group.ranks
-                        or weight.dtype != torch.bfloat16
-                        or not weight.is_contiguous()
-                        or n <= 0
-                        or n % 256
-                        or k < 64
-                        or k % 64
-                    ):
-                        continue
-                    for m in m_sizes:
-                        if (m // 256) * (n // 256) % group.world_size:
-                            continue
-                        candidates.append((f"{name}.{suffix}", m, n, k, "bf16_nk", layer))
+                    candidates.append((name, m, n, k, operation.VARIANT, layer))
 
         entries = sorted((name, m_, n, k, variant) for name, m_, n, k, variant, _ in candidates)
         unique = sorted({(m_, n, k, variant) for _, m_, n, k, variant in entries})
         if reason is None and candidates:
             if not all(_has_module(name) for name in ("boltops.dist", "tilelang.distributed.backends.ipc")):
                 reason = "BoltOPs distributed API or TileLang IPC support is unavailable"
+            else:
+                import boltops.dist as boltops_dist
+
+                operator = getattr(boltops_dist, operation.OPERATOR, None)
+                if not callable(operator):
+                    reason = f"BoltOPs {operation.OPERATOR} is unavailable"
 
         gathered = [None] * group.world_size
         dist.all_gather_object(gathered, (entries, reason, m_sizes), group=cpu_group)
@@ -144,8 +144,6 @@ class BoltOpsGemmAllReduceManager:
             logger.info("BoltOPs GEMM AllReduce: no supported row projection for selected M=%s and TP=%s", m_sizes, group.world_size)
             return
 
-        from boltops.dist import GemmAllReduce
-
         device = torch.cuda.current_device()
         self._device = device
         acquired = []
@@ -155,7 +153,7 @@ class BoltOpsGemmAllReduceManager:
                 key = (device, m_, n, k, variant)
                 entry = _SHARED_OPERATORS.get(key)
                 if entry is None:
-                    entry = [GemmAllReduce(
+                    entry = [operator(
                         m_, n, k, group=cpu_group, rccl_group=device_group,
                         device=device, variant=variant,
                     ), 0]
